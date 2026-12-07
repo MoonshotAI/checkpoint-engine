@@ -32,19 +32,35 @@ if TYPE_CHECKING:
     from checkpoint_engine.data_types import T
 
 
-def _to_named_tensor(metas: list[ParameterMeta], offset: int = 0) -> list[dict]:
+def _align_up(size: int) -> int:
+    return (size + _ALIGN_SIZE - 1) // _ALIGN_SIZE * _ALIGN_SIZE
+
+
+def _to_named_tensor(
+    metas: list[ParameterMeta], offset: int = 0, item_offsets: list[int] | None = None
+) -> list[dict]:
+    """Describe where each tensor lives in the shared buffer.
+
+    ``item_offsets`` are the per-item offsets inside the bucket (see ``H2DBucket``). Without
+    them the items are assumed to be packed back to back.
+    """
+    if item_offsets:
+        assert len(item_offsets) == len(metas), (
+            f"item_offsets length {len(item_offsets)} != metas length {len(metas)}"
+        )
     ret = []
-    for meta in metas:
-        size = meta.aligned_size
+    packed_offset = 0
+    for i, meta in enumerate(metas):
+        item_offset = item_offsets[i] if item_offsets else packed_offset
         ret.append(
             {
                 "name": meta.name,
                 "dtype": meta.dtype,
                 "shape": meta.shape,
-                "offset": offset,
+                "offset": offset + item_offset,
             }
         )
-        offset += size
+        packed_offset += meta.aligned_size
     return ret
 
 
@@ -78,19 +94,34 @@ def _gen_h2d_buckets(
         buckets.append((owner_rank, H2DBucket(size=0, ranges=[], items=[])))
         for idx, metas in enumerate(items.memory_buffer_metas_list):
             start_offset, offset = 0, 0
+            # bucket offset where the range of this memory buffer starts in the current bucket
+            range_start: int | None = None
             for meta in metas.metas:
                 s = meta.aligned_size
-                if buckets[-1][1].size + s > bucket_size:
+                bucket = buckets[-1][1]
+                # A range taken from a new memory buffer starts at an aligned bucket offset.
+                # Memory buffers pinned in-place keep the packed safetensors layout and may end
+                # at any byte offset, so appending the next buffer right after it could place
+                # its tensors at offsets that are not a multiple of their dtype size.
+                item_start = _align_up(bucket.size) if range_start is None else bucket.size
+                if item_start + s > bucket_size:
                     if offset - start_offset > 0:
-                        buckets[-1][1].ranges.append(
-                            BucketRange(idx, start_offset, offset - start_offset)
-                        )
+                        bucket.ranges.append(BucketRange(idx, start_offset, offset - start_offset))
+                        bucket.range_offsets.append(range_start)
                     start_offset = offset
                     buckets.append((owner_rank, H2DBucket(size=0, ranges=[], items=[])))
+                    bucket = buckets[-1][1]
+                    item_start = 0
+                    range_start = None
+                if range_start is None:
+                    range_start = item_start
                 offset += s
-                buckets[-1][1].size += s
-                buckets[-1][1].items.append(meta)
-            buckets[-1][1].ranges.append(BucketRange(idx, start_offset, offset - start_offset))
+                bucket.item_offsets.append(item_start)
+                bucket.size = item_start + s
+                bucket.items.append(meta)
+            bucket = buckets[-1][1]
+            bucket.ranges.append(BucketRange(idx, start_offset, offset - start_offset))
+            bucket.range_offsets.append(bucket.size if range_start is None else range_start)
         assert buckets[-1][1].size > 0, (
             f"buckets[-1][1].size {buckets[-1][1].size} should be greater than 0"
         )
@@ -714,7 +745,10 @@ class ParameterServer:
             )
             disable_h2d_buffer = True
         max_bytes = int(float(os.getenv("PS_MAX_BUCKET_SIZE_GB", "8")) * GiB)
-        bucket_size = min(max(max_bytes, max_tensor_bytes), free_bytes)
+        # Keep bucket_size aligned: the second half of the double buffer starts at
+        # ``bucket_size``, and every tensor offset inside a bucket is relative to it.
+        bucket_size = min(max(max_bytes, _align_up(max_tensor_bytes)), free_bytes)
+        bucket_size = bucket_size // _ALIGN_SIZE * _ALIGN_SIZE
         logger.info(f"[rank{self._rank}] auto detect bucket size {bucket_size / GiB:.2f} GiB")
         return bucket_size, disable_h2d_buffer
 
@@ -730,7 +764,17 @@ class ParameterServer:
             buf_ptrs, remote_ptrs, lens = [], [], []
             ptr_base = buffer.data_ptr()
             target_addr, ptrs = self._get_addr_ptrs(owner_rank)
-        for b in bucket.ranges:
+        range_offsets = bucket.range_offsets or None
+        if range_offsets is not None:
+            assert len(range_offsets) == len(bucket.ranges), (
+                f"range_offsets length {len(range_offsets)} != ranges length {len(bucket.ranges)}"
+            )
+        for i, b in enumerate(bucket.ranges):
+            if range_offsets is not None:
+                assert range_offsets[i] >= offset, (
+                    f"range {i} offset {range_offsets[i]} overlaps previous range ending at {offset}"
+                )
+                offset = range_offsets[i]
             assert offset + b.size <= bucket.size, (
                 f"offset {offset} + size {b.size} > bucket_size {bucket.size}"
             )
@@ -938,7 +982,9 @@ class ParameterServer:
                         # quit early if any rank failed
                         socket.send_pyobj(RuntimeError("Some workers failed to update weights"))
                         raise RuntimeError("Failed to update weights due to remote errors")
-                    socket.send_pyobj(_to_named_tensor(bucket.items, gidx % 2 * bucket_size))
+                    socket.send_pyobj(
+                        _to_named_tensor(bucket.items, gidx % 2 * bucket_size, bucket.item_offsets)
+                    )
                     gidx += 1
 
             socket.recv()

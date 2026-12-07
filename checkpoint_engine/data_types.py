@@ -85,6 +85,11 @@ class H2DBucket(BaseModel):
     size: int
     ranges: list[BucketRange]
     items: list[ParameterMeta]
+    # Start offset of each entry of ``ranges`` / ``items`` inside the bucket buffer.
+    # A range copied from a new memory buffer starts at a ``_ALIGN_SIZE`` boundary, because
+    # in-place pinned safetensors buffers are packed and may end at an unaligned offset.
+    range_offsets: list[int] = []
+    item_offsets: list[int] = []
 
 
 class MemoryBufferMetas(BaseModel):
