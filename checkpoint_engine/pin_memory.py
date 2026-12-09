@@ -283,6 +283,9 @@ def _normal_pin_memory(
     parameters = _load_checkpoint(files)
     if named_tensors:
         parameters.update(named_tensors)
+    if not parameters:
+        logger.warning(f"[rank{rank}] no tensors found in {files}, skip pin memory")
+        return []
     bucket_size = max(4 << 30, max(_align_size(x.dtype, x.shape) for x in parameters.values()))
 
     class MemoryBucket(BaseModel):
