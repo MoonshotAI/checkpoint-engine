@@ -503,7 +503,9 @@ class ParameterServer:
                 all_hosts.append(metas_buckets.host_ip)
             if not self._global_device_uuids:
                 global_device_uuids.append(metas_buckets.device_uuid)
-            if metas_buckets.memory_buffer_metas_list:
+            # An empty safetensors shard still yields a buffer, but one with no
+            # parameters, so the rank holds nothing to send.
+            if any(x.metas for x in metas_buckets.memory_buffer_metas_list):
                 self._current_global_parameter_metas[i] = MemoryBufferMetaList(
                     memory_buffer_metas_list=metas_buckets.memory_buffer_metas_list,
                     p2p_store_addr=metas_buckets.p2p_store_addr,
