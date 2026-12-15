@@ -362,6 +362,13 @@ def _normal_pin_memory(
         return memory_buffers
 
 
+def _is_dev_shm_file(file: str) -> bool:
+    # In-place pinned files are removed after loading, so check the resolved path:
+    # "/dev/shm/../x" or a symlink in /dev/shm must not select a file stored elsewhere.
+    dev_shm = os.path.realpath("/dev/shm")  # noqa: S108
+    return os.path.realpath(file).startswith(dev_shm + os.sep)
+
+
 def _register_checkpoint(
     *,
     files: list[str],
@@ -379,9 +386,7 @@ def _register_checkpoint(
     if inplace_pin:
         logger.info(f"[rank{rank}] allow inplace pin memory for /dev/shm/ safetensors files")
         files_to_inplace_pin = [
-            file
-            for file in files
-            if file.startswith("/dev/shm/") and file.endswith(".safetensors")  # noqa: S108
+            file for file in files if _is_dev_shm_file(file) and file.endswith(".safetensors")
         ]
         files_to_normal_pin = [file for file in files if file not in files_to_inplace_pin]
     else:

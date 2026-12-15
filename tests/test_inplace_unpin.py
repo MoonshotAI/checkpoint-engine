@@ -6,6 +6,7 @@ import pytest
 import torch.distributed as dist
 from test_update import device_manager, gen_test_tensors, get_world_size
 
+from checkpoint_engine import pin_memory
 from checkpoint_engine.ps import ParameterServer
 
 
@@ -75,6 +76,30 @@ def test_unpin_files():
     )
 
     assert result.returncode == 0
+
+
+def test_inplace_pin_only_selects_files_resolving_into_dev_shm(monkeypatch: pytest.MonkeyPatch):
+    calls: dict[str, list[str]] = {}
+
+    def fake_normal_pin_memory(*, files: list[str], **kwargs) -> list:
+        calls["normal"] = files
+        return []
+
+    def fake_inplace_pin_memory(files: list[str], rank: int | None = None) -> list:
+        calls["inplace"] = files
+        return []
+
+    monkeypatch.setattr(pin_memory, "_normal_pin_memory", fake_normal_pin_memory)
+    monkeypatch.setattr(pin_memory, "_inplace_pin_memory", fake_inplace_pin_memory)
+
+    in_shm = "/dev/shm/model.safetensors"  # noqa: S108
+    escapes_shm = "/dev/shm/../tmp/model.safetensors"  # noqa: S108
+    pin_memory._register_checkpoint(files=[in_shm, escapes_shm], named_tensors={}, inplace_pin=True)
+
+    # in-place pinned files are deleted afterwards, so a path that only looks like
+    # it is under /dev/shm must go through normal pinning
+    assert calls["inplace"] == [in_shm]
+    assert calls["normal"] == [escapes_shm]
 
 
 if __name__ == "__main__":
