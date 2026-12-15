@@ -86,9 +86,15 @@ def update_weights_from_ipc(
             payload: list[FlattenedTensorMetadata] | Exception | None = socket.recv_pyobj()
             if released:
                 assert payload is None, "Should not receive any payload after released"
-                if post_hook is not None:
-                    post_hook()
-                device_manager.device_module.synchronize()
+                try:
+                    if post_hook is not None:
+                        post_hook()
+                    device_manager.device_module.synchronize()
+                except Exception as e:
+                    # Report the failure so the Parameter Server does not wait forever for a reply.
+                    msg = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                    socket.send_string(msg)
+                    raise
                 socket.send(b"")
                 break
             if payload is None:  # done signal

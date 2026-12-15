@@ -966,7 +966,17 @@ class ParameterServer:
             )
             # Notify worker to call post_hook
             socket.send_pyobj(None)
-            socket.recv()
+            resp = socket.recv()
+            if resp != b"":
+                msg = resp.decode("utf-8")
+                logger.error(
+                    f"[rank{self._rank}] receive error response from worker when running post_hook in checkpoint {checkpoint_name}: {msg}"
+                )
+                ret_code.fill_(1)
+            dist.all_reduce(ret_code, op=torch.distributed.ReduceOp.SUM, group=ranks_group)
+            self.device_manager.device_module.synchronize()
+            if ret_code.item() != 0:
+                raise RuntimeError("Failed to run post_hook on some workers")
         finally:
             req_thread.join()
             dist.barrier(group=ranks_group)
