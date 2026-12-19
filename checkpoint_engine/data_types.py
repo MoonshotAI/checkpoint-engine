@@ -28,7 +28,7 @@ def _dt_validate(value: Any) -> torch.dtype:
         except AttributeError as e:
             raise ValueError(f"unknown dtype: {value}") from e
     if not isinstance(value, torch.dtype):
-        raise TypeError(f"dtype {value} should be torch.dtype, got {type(value)}")
+        raise ValueError(f"dtype {value} should be torch.dtype, got {type(value)}")
     return value
 
 
@@ -44,7 +44,7 @@ def _size_validate(value: Any) -> torch.Size:
     if isinstance(value, list | tuple):
         return torch.Size(value)
     if not isinstance(value, torch.Size):
-        raise TypeError(f"size {value} should be torch.Size, got {type(value)}")
+        raise ValueError(f"size {value} should be torch.Size, got {type(value)}")
     return value
 
 
