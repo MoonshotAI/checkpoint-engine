@@ -156,7 +156,11 @@ def _parse_NCCL_IB_HCA(value: str, available_devices: list[str]) -> list[str]:
 def _resolve_device_specs(
     device_specs: list[str], is_exact_match: bool, available_devices: list[str]
 ) -> list[str]:
-    devices = set()
+    # Preserve order: an explicit list order is the rank to device mapping
+    # the user asked for, and prefix expansion should follow the order
+    # devices were discovered in. Sorting here put mlx5_10 before mlx5_2
+    # and reversed explicit lists such as =mlx5_1,mlx5_0.
+    devices: dict[str, None] = {}
     for spec in device_specs:
         parts = spec.split(":", 1)
         device_name = parts[0].strip()
@@ -175,9 +179,9 @@ def _resolve_device_specs(
             continue
 
         for base_dev in base_devices:
-            devices.add(base_dev)
+            devices.setdefault(base_dev, None)
 
-    return sorted(devices)
+    return list(devices)
 
 
 def has_efa_pci() -> bool:

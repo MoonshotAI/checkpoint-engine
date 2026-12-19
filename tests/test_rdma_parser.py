@@ -201,3 +201,16 @@ def test_get_my_rdma_device_invalid_config(
     """Test _get_my_rdma_device with invalid configuration"""
     with pytest.raises(error):
         _get_my_rdma_device(local_rank, gpu_count, devices)
+
+
+def test_parse_preserves_explicit_device_order():
+    # The order in an explicit list is the rank mapping the user chose, so
+    # it must not be sorted away.
+    avail = [f"mlx5_{i}" for i in range(4)]
+    assert _parse_NCCL_IB_HCA("=mlx5_1,mlx5_0", avail) == ["mlx5_1", "mlx5_0"]
+
+
+def test_parse_prefix_expansion_keeps_discovery_order():
+    # Lexicographic sorting would put mlx5_10 and mlx5_11 before mlx5_2.
+    avail = [f"mlx5_{i}" for i in range(12)]
+    assert _parse_NCCL_IB_HCA("mlx5", avail) == avail
