@@ -301,6 +301,11 @@ def _normal_pin_memory(
         )
         buckets[-1].size += size
 
+    # The returned buffers replace the shared memory pool, so a shorter list would drop the rest of the pool
+    assert not shared_pin_memory or len(buckets) == len(shared_pin_memory), (
+        f"checkpoint needs {len(buckets)} buckets, but the shared memory pool has {len(shared_pin_memory)}"
+    )
+
     memory_buffers = [
         MemoryBuffer(buffer=torch.empty(0), size=bucket.size, metas=bucket.metas)
         for bucket in buckets
@@ -312,9 +317,6 @@ def _normal_pin_memory(
         if shared_pin_memory:
             # If shared_pin_memory is provided, reuse the pin memory buffer, do not allocate new one
             # Reusing pin memory only support fixed shape of checkpoints, which is registered the first time
-            assert idx < len(shared_pin_memory), (
-                f"idx {idx} should be less than shared_pin_memory length {len(shared_pin_memory)}"
-            )
             assert shared_pin_memory[idx].size == size, (
                 f"shared_pin_memory[{idx}].size {shared_pin_memory[idx].size} should be equal to {size}"
             )
@@ -374,6 +376,7 @@ def _register_checkpoint(
         f"[rank{rank}] start to register checkpoint with {len(files)} files and {len(named_tensors)} named_tensors"
     )
     if not files and not named_tensors:
+        assert not shared_pin_memory, "cannot reuse the shared memory pool for an empty checkpoint"
         return []
     memory_buffers: list[MemoryBuffer] = []
     if inplace_pin:
