@@ -26,6 +26,7 @@ from checkpoint_engine.device_utils import DeviceManager, get_ip, npu_generate_u
 from checkpoint_engine.ipc_handler import IPCHandler, build_ipc_handler
 from checkpoint_engine.p2p_store import P2PStore
 from checkpoint_engine.pin_memory import _ALIGN_SIZE, _register_checkpoint
+from checkpoint_engine.streaming import BucketStreamer, read_safetensors_lazy
 
 
 if TYPE_CHECKING:
@@ -223,6 +224,8 @@ class ParameterServer:
 
         # stores the name of the checkpoint currently using the shared memory pool, or empty string if none
         self._current_shared_memory_pool_user: str = ""
+        self._no_full_pin = os.getenv("PS_NO_FULL_PIN") == "1"
+        self._lazy_files: dict[str, list[tuple[str, int]]] = {}
         self._memory_pool: dict[str, list[MemoryBuffer]] = {}
         self._memory_pool[self.shared_memory_pool_name] = []
         # dict key is owner_rank, value is a bucket metas list in owner_rank
@@ -234,17 +237,14 @@ class ParameterServer:
         # backend for device memory. Skip the store entirely on unsupported backends
         # rather than eagerly initializing something that can never be used (and whose
         # engine.initialize() may fail with more than just ImportError).
-        if self.device_manager.supports_device_p2p():
+        if not self._no_full_pin and self.device_manager.supports_device_p2p():
             try:
                 self._p2p_store = P2PStore(self.device_manager)
             except ImportError as e:
                 logger.warning(f"[rank{self._rank}] fail to initialize p2p store due to {e}")
                 self._p2p_store = None
         else:
-            logger.info(
-                f"[rank{self._rank}] p2p store disabled: not supported on device type "
-                f"'{self.device_manager.device_type}'"
-            )
+            logger.info(f"[rank{self._rank}] p2p store disabled")
             self._p2p_store = None
 
         self._device_uuid = _get_physical_gpu_id(self.device_manager, device_index)
@@ -330,6 +330,14 @@ class ParameterServer:
             use_inplace_pin_memory: If True (default), allows inplace pin memory for /dev/shm/ safetensors files.
                 This option is ignored when ``use_shared_memory_pool`` is True.
         """
+        if getattr(self, "_no_full_pin", False):
+            if use_shared_memory_pool or named_tensors is not None:
+                raise ValueError("PS_NO_FULL_PIN=1 requires safetensors files only")
+            assert checkpoint_name not in self._memory_pool
+            self._memory_pool[checkpoint_name], self._lazy_files[checkpoint_name] = (
+                read_safetensors_lazy(files or [], self._rank)
+            )
+            return
         if not self.device_manager.supports_inplace_pin() and use_inplace_pin_memory:
             logger.warning(
                 f"[rank{self._rank}] Only cuda devices support in-place pin memory, set use_inplace_pin_memory to False"
@@ -457,6 +465,7 @@ class ParameterServer:
                 raise
             # we won't delete the memory pool if unpinning fails.
             del self._memory_pool[checkpoint_name]
+            self._lazy_files.pop(checkpoint_name, None)
         # see https://github.com/pytorch/pytorch/blob/31d5c675394705f8a6bc767f80ae14bf4f01246b/torch/csrc/cuda/Module.cpp#L2018
         # this works by using torch>=2.5.0 on cuda; NPU/XPU fall back to gc.collect().
         self.device_manager.host_empty_cache()
@@ -793,6 +802,9 @@ class ParameterServer:
         ranks_group: dist.DistributedProcessGroup | None,
         ranks: list[int] | None = None,
     ):
+        no_full_pin = getattr(self, "_no_full_pin", False)
+        if no_full_pin and ranks:
+            raise RuntimeError("P2P update is not supported with PS_NO_FULL_PIN=1")
         assert len(self._current_global_parameter_metas) != 0, "parameter metas is empty"
         assert dist.is_initialized(), "process group is not initialized"
 
@@ -876,6 +888,18 @@ class ParameterServer:
             if len(buckets_by_receiver_rank[receiver_rank]) > max_len:
                 max_len = len(buckets_by_receiver_rank[receiver_rank])
 
+        streamer = (
+            BucketStreamer(
+                self._lazy_files[checkpoint_name],
+                bucket_size,
+                self.device_manager,
+                self._local_rank,
+                h2d_buffer,
+            )
+            if no_full_pin and receiver_rank_buckets
+            else None
+        )
+
         socket, socket_paths = self._bind_zmq_socket()
         req_thread = threading.Thread(
             target=req_func,
@@ -889,8 +913,10 @@ class ParameterServer:
         ret_code = torch.zeros((), device=self.device_manager.device_type, dtype=torch.int64)
         buffer_b: torch.Tensor | None = None
         try:
+            if streamer is not None:
+                streamer.start(receiver_rank_buckets[0][1])
             for i in range(max_len):
-                if i < len(receiver_rank_buckets) and not disable_h2d_buffer:
+                if streamer is None and i < len(receiver_rank_buckets) and not disable_h2d_buffer:
                     self._copy_to_buffer(
                         checkpoint_name,
                         receiver_rank_buckets[i][1],
@@ -913,7 +939,14 @@ class ParameterServer:
                     start = gidx % 2 * bucket_size
                     buffer_b: torch.Tensor = buffer[start : start + bucket.size]
                     if receiver_rank == self._rank:
-                        if disable_h2d_buffer:
+                        if streamer is not None:
+                            next_bucket = (
+                                receiver_rank_buckets[i + 1][1]
+                                if i + 1 < len(receiver_rank_buckets)
+                                else None
+                            )
+                            streamer.load_next(bucket, buffer_b, next_bucket)
+                        elif disable_h2d_buffer:
                             if p2p_update:
                                 assert bucket == receiver_rank_buckets[i][1]
                             self._copy_to_buffer(
@@ -949,6 +982,8 @@ class ParameterServer:
             # Notify worker to release handle
             socket.send_pyobj(None)
             socket.recv()
+            if streamer is not None:
+                streamer.close()
             # Set to None in correct order (views first, then base tensors)
             del buffer_b, h2d_buffer, buffer, handle
             self.device_manager.device_module.synchronize()
@@ -968,6 +1003,8 @@ class ParameterServer:
             socket.send_pyobj(None)
             socket.recv()
         finally:
+            if streamer is not None:
+                streamer.close()
             req_thread.join()
             dist.barrier(group=ranks_group)
             socket.close()
