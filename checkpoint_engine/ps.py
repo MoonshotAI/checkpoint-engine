@@ -335,19 +335,30 @@ class ParameterServer:
                 f"[rank{self._rank}] Only cuda devices support in-place pin memory, set use_inplace_pin_memory to False"
             )
             use_inplace_pin_memory = False
+        if use_shared_memory_pool:
+            logger.info(f"[rank{self._rank}] checkpoint {checkpoint_name} use shared memory pool")
+            assert self._current_shared_memory_pool_user == "", (
+                f"cannot register checkpoint {checkpoint_name} to shared memory pool, "
+                f"since checkpoint {self._current_shared_memory_pool_user} is already using shared memory pool. "
+                f"This registration may cause unexpected conflicts."
+            )
+            assert checkpoint_name not in self._memory_pool, (
+                f"checkpoint {checkpoint_name} already registered"
+            )
+        else:
+            assert (
+                checkpoint_name not in self._memory_pool
+                and checkpoint_name != self._current_shared_memory_pool_user
+            ), f"checkpoint {checkpoint_name} already registered"
+
+        # Since we set the uninitialized shared memory pool to empty list,
+        # we can check whether this is the first time to use shared memory pool
+        _is_first_time = (
+            not self._memory_pool[self.shared_memory_pool_name] if use_shared_memory_pool else False
+        )
+        registered_memory = False
         try:
             if use_shared_memory_pool:
-                logger.info(
-                    f"[rank{self._rank}] checkpoint {checkpoint_name} use shared memory pool"
-                )
-                assert self._current_shared_memory_pool_user == "", (
-                    f"cannot register checkpoint {checkpoint_name} to shared memory pool, "
-                    f"since checkpoint {self._current_shared_memory_pool_user} is already using shared memory pool. "
-                    f"This registration may cause unexpected conflicts."
-                )
-                # Since we set the uninitialized shared memory pool to empty list,
-                # we can check whether this is the first time to use shared memory pool
-                _is_first_time = not self._memory_pool[self.shared_memory_pool_name]
                 self._memory_pool[self.shared_memory_pool_name] = _register_checkpoint(
                     files=files or [],
                     named_tensors=named_tensors or {},
@@ -356,27 +367,28 @@ class ParameterServer:
                     inplace_pin=False,  # inplace pin memory is not compatible with shared memory pool
                 )
                 self._current_shared_memory_pool_user = checkpoint_name
+                registered_memory = True
                 if self._p2p_store is not None and _is_first_time:
                     self._register_parameters_to_p2p_store(checkpoint_name)
             else:
-                assert checkpoint_name not in self._memory_pool, (
-                    f"checkpoint {checkpoint_name} already registered"
-                )
                 self._memory_pool[checkpoint_name] = _register_checkpoint(
                     files=files or [],
                     named_tensors=named_tensors or {},
                     rank=self._rank,
                     inplace_pin=use_inplace_pin_memory,
                 )
+                registered_memory = True
                 if self._p2p_store is not None:
                     self._register_parameters_to_p2p_store(checkpoint_name)
         except Exception:
             logger.exception(
                 f"[rank{self._rank}] fail to register checkpoint {checkpoint_name} with files {files}"
             )
-            if self._p2p_store is not None and not use_shared_memory_pool:
-                self._unregister_parameters_from_p2p_store(checkpoint_name)
-            self.unregister_checkpoint(checkpoint_name)
+            if registered_memory:
+                if use_shared_memory_pool and not _is_first_time:
+                    self._current_shared_memory_pool_user = ""
+                else:
+                    self._release_checkpoint_memory(checkpoint_name)
             raise
 
     def unregister_checkpoint(self, checkpoint_name: str, force: bool = False) -> None:
@@ -407,6 +419,9 @@ class ParameterServer:
                 f"[rank{self._rank}] unregister {num_unregistered} parameters from p2p store for checkpoint {checkpoint_name}"
             )
 
+        self._release_checkpoint_memory(checkpoint_name)
+
+    def _release_checkpoint_memory(self, checkpoint_name: str) -> None:
         if checkpoint_name == self._current_shared_memory_pool_user:
             self._current_shared_memory_pool_user = ""
             del self._memory_pool[self.shared_memory_pool_name]
@@ -888,6 +903,22 @@ class ParameterServer:
         gidx = 0
         ret_code = torch.zeros((), device=self.device_manager.device_type, dtype=torch.int64)
         buffer_b: torch.Tensor | None = None
+
+        def _check_worker_response(stage: str) -> None:
+            resp = socket.recv()
+            if resp != b"":
+                msg = resp.decode("utf-8", errors="replace")
+                logger.error(
+                    f"[rank{self._rank}] receive error response for {stage} in checkpoint {checkpoint_name}: {msg}"
+                )
+                ret_code.fill_(1)
+            dist.all_reduce(ret_code, op=torch.distributed.ReduceOp.SUM, group=ranks_group)
+            self.device_manager.device_module.synchronize()
+            if ret_code.item() != 0:
+                # quit early if any rank failed
+                socket.send_pyobj(RuntimeError("Some workers failed to update weights"))
+                raise RuntimeError("Failed to update weights due to remote errors")
+
         try:
             for i in range(max_len):
                 if i < len(receiver_rank_buckets) and not disable_h2d_buffer:
@@ -925,23 +956,11 @@ class ParameterServer:
                         else:
                             buffer_b.data.copy_(h2d_buffer[: bucket.size])
                     dist.broadcast(buffer_b, src=receiver_rank, group=ranks_group)
-                    resp = socket.recv()
-                    if resp != b"":
-                        msg = resp.decode("utf-8")
-                        logger.error(
-                            f"[rank{self._rank}] receive error response from rank {receiver_rank} for bucket {gidx} in checkpoint {checkpoint_name}: {msg}"
-                        )
-                        ret_code.fill_(1)
-                    dist.all_reduce(ret_code, op=torch.distributed.ReduceOp.SUM, group=ranks_group)
-                    self.device_manager.device_module.synchronize()
-                    if ret_code.item() != 0:
-                        # quit early if any rank failed
-                        socket.send_pyobj(RuntimeError("Some workers failed to update weights"))
-                        raise RuntimeError("Failed to update weights due to remote errors")
+                    _check_worker_response("ipc handle" if gidx == 0 else f"bucket {gidx - 1}")
                     socket.send_pyobj(_to_named_tensor(bucket.items, gidx % 2 * bucket_size))
                     gidx += 1
 
-            socket.recv()
+            _check_worker_response("ipc handle" if gidx == 0 else f"bucket {gidx - 1}")
             device_mem = self.device_manager.device_module.mem_get_info()
             logger.info(
                 f"[rank{self._rank}] weights broadcast done, device mem usage: {(device_mem[1] - device_mem[0]) / 1024 / 1024:.2f} MB, allocated memory: {self.device_manager.device_module.memory_allocated() / 1024 / 1024:.2f} MB, reserved memory: {self.device_manager.device_module.memory_reserved() / 1024 / 1024:.2f} MB"
